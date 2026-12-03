@@ -1,4 +1,9 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
+// Free, keyless public APIs — Open Library (books), Open-Meteo (weather), wger (exercises)
+import { isAbort } from "./lib/http";
+import { searchBooks, workUrl } from "./lib/openLibrary";
+import { getCurrentConditions, toRunWeather, getApproxPosition } from "./lib/openMeteo";
+import { searchExercises, getExercise, rememberExercise, exercisePageUrl } from "./lib/wger";
 
 // ═══════════════════════════════════════════════════════════════
 // DATA
@@ -577,6 +582,7 @@ const dateKey = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"
 const weekKey = (date) => { const d = new Date(date); const day = d.getDay(); const diff = d.getDate() - day + (day === 0 ? -6 : 1); const mon = new Date(d.setDate(diff)); return `${mon.getFullYear()}-W${String(mon.getMonth()+1).padStart(2,"0")}-${String(mon.getDate()).padStart(2,"0")}`; };
 
 const sk = (user, k) => user ? `iron-grimoire:${user}:${k}` : `iron-grimoire:${k}`;
+const codexKey = (name) => (name || "").trim().toLowerCase();
 async function load(user, key, fb) { try { const r = localStorage.getItem(sk(user,key)); return r !== null ? JSON.parse(r) : fb; } catch { return fb; } }
 async function save(user, key, v) {
   try { localStorage.setItem(sk(user,key), JSON.stringify(v)); }
@@ -602,6 +608,7 @@ const BACKUP_KEYS = [
   "books", "readingSessions", "loreXP",
   "stallThreshold", "programs", "activeProgramId", "cycleState",
   "lastMonthlyRecapSeen",
+  "codexLinks",
 ];
 
 function buildBackupObject(name) {
@@ -1226,6 +1233,18 @@ function LoreBookEditView({ book, onSave, onBack }) {
   const [pages, setPages] = useState(book?.pages ? String(book.pages) : "");
   const [coverUrl, setCoverUrl] = useState(book?.coverUrl || "");
   const [shelf, setShelf] = useState(book?.shelf || "want");
+  const [olKey, setOlKey] = useState(book?.olKey || "");
+  const [showArchive, setShowArchive] = useState(!book);
+  const [filledFrom, setFilledFrom] = useState("");
+
+  const pickFromArchive = (r) => {
+    setTitle(r.title);
+    setAuthor(r.author || "");
+    if (r.pages) setPages(String(r.pages));
+    if (r.coverUrl) setCoverUrl(r.coverUrl);
+    setOlKey(r.key || "");
+    setFilledFrom(r.title);
+  };
 
   const handleSave = () => {
     if (!title.trim()) { alert("Title required."); return; }
@@ -1235,6 +1254,7 @@ function LoreBookEditView({ book, onSave, onBack }) {
       pages: pages ? parseInt(pages) : null,
       coverUrl: coverUrl.trim(),
       shelf,
+      ...(olKey ? { olKey } : {}),
     });
   };
 
@@ -1242,6 +1262,11 @@ function LoreBookEditView({ book, onSave, onBack }) {
     <div style={S.c}>
       <AnimStyles/>
       <div style={S.wH}><button style={S.bk} onClick={onBack}>‹</button><h2 style={S.wT}>{book ? "Edit Book" : "Add Book"}</h2></div>
+      {showArchive
+        ? <BookArchiveSearch initialQuery={book ? [book.title, book.author].filter(Boolean).join(" ") : ""} onPick={pickFromArchive}/>
+        : <button style={S.archiveToggle} onClick={()=>setShowArchive(true)}>🔍 Find this book on Open Library</button>}
+      {filledFrom && <p style={S.archiveFilled}>✓ Filled in from Open Library — page counts vary by edition, so adjust if yours differs.</p>}
+      {olKey && <p style={S.archiveNote}><a href={workUrl(olKey)} {...extLink}>View on Open Library</a></p>}
       <div style={S.sectionHead}>Title *</div>
       <input style={{...S.authInput,textAlign:"left"}} placeholder="Book title" value={title} onChange={e=>setTitle(e.target.value)}/>
       <div style={S.sectionHead}>Author</div>
@@ -1414,6 +1439,163 @@ function LoreFinishBookView({ book, onSave, onBack }) {
   );
 }
 
+// ═══════════════════════════════════════════════════════════════
+// FREE API PANELS — Open Library (Lore) · wger (Iron)
+// Open-Meteo lives inside StrideLogView.
+// ═══════════════════════════════════════════════════════════════
+
+const extLink = { target: "_blank", rel: "noopener noreferrer", style: { color: "#a08c66", textDecoration: "underline" } };
+
+// Search Open Library and hand the picked book back to the form.
+function BookArchiveSearch({ initialQuery, onPick }) {
+  const [q, setQ] = useState(initialQuery || "");
+  const [search, setSearch] = useState({ status: "idle", results: [], error: "" });
+  const ctrlRef = useRef(null);
+  useEffect(() => () => ctrlRef.current?.abort(), []);
+
+  const run = async () => {
+    const query = q.trim();
+    if (!query) return;
+    ctrlRef.current?.abort();
+    const ctrl = new AbortController(); ctrlRef.current = ctrl;
+    setSearch({ status: "loading", results: [], error: "" });
+    try {
+      const results = await searchBooks(query, { signal: ctrl.signal });
+      if (!ctrl.signal.aborted) setSearch({ status: "done", results, error: "" });
+    } catch (e) {
+      if (!ctrl.signal.aborted && !isAbort(e)) setSearch({ status: "error", results: [], error: e.message });
+    }
+  };
+
+  return (
+    <div style={S.archiveBox}>
+      <div style={S.archiveHead}>🔍 Search the Archives</div>
+      <div style={S.settingsAddRow}>
+        <input style={{...S.authInput,flex:1,textAlign:"left"}} placeholder="Title, author, or ISBN" value={q} onChange={e=>setQ(e.target.value)} onKeyDown={e=>e.key==="Enter"&&run()} enterKeyHint="search" aria-label="Search Open Library"/>
+        <button style={S.settingsAddBtn} onClick={run} aria-label="Search">⌕</button>
+      </div>
+      {search.status === "loading" && <p style={S.archiveNote}>Consulting the archives…</p>}
+      {search.status === "error" && <p style={S.archiveErr}>{search.error}</p>}
+      {search.status === "done" && search.results.length === 0 && <p style={S.archiveNote}>No matches — try fewer words, or fill it in by hand below.</p>}
+      {search.results.length > 0 && <div style={S.bookList}>{search.results.map(r => (
+        <button key={r.key || r.title} style={S.bookRow} onClick={()=>{ onPick(r); setSearch({ status: "idle", results: [], error: "" }); }}>
+          {r.coverUrl ? <img src={r.coverUrl} style={S.bookCoverThumb} alt="" loading="lazy" onError={e=>{e.currentTarget.style.visibility="hidden";}}/> : <div style={S.bookCoverPlaceholder}>📖</div>}
+          <div style={{flex:1,textAlign:"left",overflow:"hidden"}}>
+            <span style={S.bookTitle}>{r.title}</span>
+            {r.author && <span style={S.bookAuthor}>{r.author}</span>}
+            <span style={S.archiveMeta}>{[r.year, r.pages ? `~${r.pages} pages` : null].filter(Boolean).join(" · ")}</span>
+          </div>
+          <span style={S.dArr}>▸</span>
+        </button>
+      ))}</div>}
+      <p style={S.attribution}>Book data from <a href="https://openlibrary.org" {...extLink}>Open Library</a></p>
+    </div>
+  );
+}
+
+// For lifts with no built-in form guide: bind them to a wger exercise entry.
+function CodexPanel({ exerciseName, linkedId, onLink }) {
+  const [entry, setEntry] = useState(null);
+  const [entryState, setEntryState] = useState({ status: linkedId ? "loading" : "idle", error: "" });
+  const [term, setTerm] = useState(exerciseName);
+  const [search, setSearch] = useState({ status: "idle", results: [], error: "" });
+  const searchCtrl = useRef(null);
+
+  // Bound → open the entry (on-device cache first, so it works offline too)
+  useEffect(() => {
+    if (!linkedId) { setEntry(null); return; }
+    const ctrl = new AbortController();
+    setEntryState({ status: "loading", error: "" });
+    getExercise(linkedId, { signal: ctrl.signal })
+      .then(ex => { if (!ctrl.signal.aborted) { setEntry(ex); setEntryState({ status: "done", error: "" }); } })
+      .catch(e => { if (!ctrl.signal.aborted && !isAbort(e)) setEntryState({ status: "error", error: e.message }); });
+    return () => ctrl.abort();
+  }, [linkedId]);
+
+  const runSearch = async (raw) => {
+    const query = (raw ?? term).trim();
+    if (query.length < 2) return;
+    searchCtrl.current?.abort();
+    const ctrl = new AbortController(); searchCtrl.current = ctrl;
+    setSearch({ status: "loading", results: [], error: "" });
+    try {
+      const results = await searchExercises(query, { signal: ctrl.signal });
+      if (!ctrl.signal.aborted) setSearch({ status: "done", results, error: "" });
+    } catch (e) {
+      if (!ctrl.signal.aborted && !isAbort(e)) setSearch({ status: "error", results: [], error: e.message });
+    }
+  };
+
+  // Not bound → look the lift up by its own name right away
+  useEffect(() => {
+    if (!linkedId) runSearch(exerciseName);
+    return () => searchCtrl.current?.abort();
+  }, [linkedId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const bind = (m) => { rememberExercise(m); onLink(m.id); };
+
+  if (linkedId) {
+    if (!entry && entryState.status === "error") return (<>
+      <p style={S.archiveErr}>{entryState.error}</p>
+      <button style={S.codexUnlink} onClick={()=>onLink(null)}>Unbind and search again</button>
+    </>);
+    if (!entry) return <p style={S.archiveNote}>Opening the codex…</p>;
+    const facts = [
+      ["Primary", entry.muscles.join(" · ")],
+      ["Secondary", entry.secondary.join(" · ")],
+      ["Equipment", entry.equipment.join(" · ")],
+      ["Category", entry.category],
+    ].filter(([, v]) => v);
+    return (<>
+      <div style={S.codexBox}>
+        <span style={S.codexLabel}>✦ Codex Entry</span>
+        <span style={S.codexName}>{entry.name}</span>
+        {entry.aliases.length > 0 && <span style={S.codexAliases}>Also called {entry.aliases.join(", ")}</span>}
+        {entry.image && <img src={entry.image.url} alt={`${entry.name} demonstration`} style={S.codexImg} loading="lazy" onError={e=>{e.currentTarget.style.display="none";}}/>}
+        {facts.length > 0 && <div style={S.codexFacts}>{facts.map(([k, v]) => (
+          <div key={k} style={S.codexFactRow}><span style={S.codexFactLbl}>{k}</span><span style={S.codexFactVal}>{v}</span></div>
+        ))}</div>}
+      </div>
+      {entry.steps.length > 0 ? <>
+        <div style={S.cueHeader}>◆ How to Perform</div>
+        <div style={S.cueList}>{entry.steps.map((c,i)=>(<div key={i} style={S.cueRow}><span style={S.cueNum}>{i+1}</span><span style={S.cueText}>{c}</span></div>))}</div>
+      </> : <p style={S.archiveNote}>This entry has no written instructions yet.</p>}
+      {entry.notes.length > 0 && <>
+        <div style={S.cueHeader}>◆ Form Notes</div>
+        <div style={S.cueList}>{entry.notes.map((c,i)=>(<div key={i} style={S.cueRow}><span style={S.cueNum}>›</span><span style={S.cueText}>{c}</span></div>))}</div>
+      </>}
+      <p style={S.attribution}>
+        From the <a href={exercisePageUrl(entry.id)} {...extLink}>wger</a> exercise library · text by {entry.textCredit.author}, <a href={entry.textCredit.license.url} {...extLink}>{entry.textCredit.license.name}</a>
+        {entry.image && <> · image by {entry.image.author || "wger contributors"}, <a href={entry.image.license.url} {...extLink}>{entry.image.license.name}</a></>}
+      </p>
+      <button style={S.codexUnlink} onClick={()=>onLink(null)}>Not the right lift? Unbind</button>
+    </>);
+  }
+
+  return (<>
+    <div style={S.cueHeader}>◆ Consult the Codex</div>
+    <p style={S.codexIntro}>No built-in form guide for this lift yet. Bind it to an entry from the free wger exercise library:</p>
+    <div style={S.settingsAddRow}>
+      <input style={{...S.authInput,flex:1,textAlign:"left"}} value={term} onChange={e=>setTerm(e.target.value)} onKeyDown={e=>e.key==="Enter"&&runSearch()} placeholder="Search exercises…" enterKeyHint="search" aria-label="Search the exercise library"/>
+      <button style={S.settingsAddBtn} onClick={()=>runSearch()} aria-label="Search">⌕</button>
+    </div>
+    {search.status === "loading" && <p style={S.archiveNote}>Searching the codex…</p>}
+    {search.status === "error" && <p style={S.archiveErr}>{search.error}</p>}
+    {search.status === "done" && search.results.length === 0 && <p style={S.archiveNote}>No entries match — try a simpler name, like “split squat” or “row”.</p>}
+    {search.results.length > 0 && <div style={S.bookList}>{search.results.map(m => (
+      <button key={m.id} style={S.codexMatch} onClick={()=>bind(m)}>
+        {m.image ? <img src={m.image.thumb} alt="" style={S.codexMatchThumb} loading="lazy" onError={e=>{e.currentTarget.style.visibility="hidden";}}/> : <div style={S.codexMatchPh}>✦</div>}
+        <div style={{flex:1,textAlign:"left",overflow:"hidden"}}>
+          <span style={S.bookTitle}>{m.name}</span>
+          <span style={S.archiveMeta}>{[m.category, m.equipment.join(", ")].filter(Boolean).join(" · ")}</span>
+        </div>
+        <span style={S.codexBindTag}>Bind ▸</span>
+      </button>
+    ))}</div>}
+    <p style={S.attribution}>Exercise library by <a href="https://wger.de" {...extLink}>wger</a> · free and open source</p>
+  </>);
+}
+
 function ProgressionChart({ history, exerciseId, pr }) {
   const exHistory = [];
   history.forEach(entry => {
@@ -1519,6 +1701,8 @@ export default function App() {
   const [earnedSynergyBonus, setEarnedSynergyBonus] = useState(0);
   const [ironLeveledUp, setIronLeveledUp] = useState(false);
   const [activeExercise, setActiveExercise] = useState(null);
+  // Custom lifts bound to a wger exercise entry: { [lowercased exercise name]: wgerId }
+  const [codexLinks, setCodexLinks] = useState({});
   const [activeBookId, setActiveBookId] = useState(null);
   const [newAchievements, setNewAchievements] = useState([]);
   const [completedQuestsThisAction, setCompletedQuestsThisAction] = useState([]);
@@ -1572,7 +1756,7 @@ export default function App() {
 
   // Load user data
   useEffect(() => { if (!user) return; (async () => {
-    const [h, lw, pr, ix, dx, mx, hb, hl, md, ua, dq, wq, qc, asc, chc, cw, cmt, cmdp, bl, tm, lf, rn, sx, ap, bk, rs, lxp, st, savedProgs, savedActiveProg, savedCycle] = await Promise.all([
+    const [h, lw, pr, ix, dx, mx, hb, hl, md, ua, dq, wq, qc, asc, chc, cw, cmt, cmdp, bl, tm, lf, rn, sx, ap, bk, rs, lxp, st, savedProgs, savedActiveProg, savedCycle, cl] = await Promise.all([
       load(user, "history", []), load(user, "lastWeights", {}), load(user, "prs", {}),
       load(user, "ironXP", 0), load(user, "discXP", 0), load(user, "mindXP", 0),
       load(user, "habits", PRESET_HABITS.slice(0,3)), load(user, "habitLog", {}),
@@ -1596,6 +1780,7 @@ export default function App() {
       load(user, "programs", null),
       load(user, "activeProgramId", "classic"),
       load(user, "cycleState", {}),
+      load(user, "codexLinks", {}),
     ]);
     setHistory(h); setLastWeights(lw); setPrs(pr);
     setIronXP(ix); setDiscXP(dx); setMindXP(mx);
@@ -1607,6 +1792,7 @@ export default function App() {
     setRuns(rn); setStrideXP(sx); setActiveProgram(ap);
     setBooks(bk); setReadingSessions(rs); setLoreXP(lxp);
     setStallThreshold(st);
+    setCodexLinks(cl && typeof cl === "object" ? cl : {});
     // Programs: migrate legacy flat `workouts` into the program registry on first load.
     // Always refresh the demonsun preset from code so content updates ship.
     let progs;
@@ -1895,6 +2081,18 @@ export default function App() {
     const stats = computeAllStats({ history, habits, habitLog, meditations: nm, prs, ironXP: newIronXP, discXP: newDiscXP, mindXP: newMindXP, questsCompleted: newQC, ascensions, customHabitsCreated, bodyLog, books, readingSessions });
     await checkAchievements(stats);
     setView("med-summary");
+  };
+
+  // ─── IRON CODEX (wger) ───
+  // Binds a lift without a built-in form guide to a wger exercise entry, by
+  // name, so the link holds across days and programs that reuse the lift.
+  const linkCodex = async (exerciseName, wgerId) => {
+    const k = codexKey(exerciseName);
+    if (!k) return;
+    const next = { ...codexLinks };
+    if (wgerId) next[k] = wgerId; else delete next[k];
+    setCodexLinks(next);
+    await save(user, "codexLinks", next);
   };
 
   // ─── STRIDE (CARDIO) ───
@@ -2454,17 +2652,26 @@ export default function App() {
     );
   }
 
-  if (view === "exercise-detail" && activeExercise) { const info = EXERCISE_INFO[activeExercise.name] || { muscles:"", howto:[], cues:["Form info unavailable"] }; const pr = prs[activeExercise.id]; return (
+  if (view === "exercise-detail" && activeExercise) { const curated = EXERCISE_INFO[activeExercise.name]; const info = curated || { muscles:"", howto:[], cues:[] }; const pr = prs[activeExercise.id]; return (
     <div style={S.c}>
       <AnimStyles/>
       <div style={S.wH}><button style={S.bk} onClick={()=>setView("iron-workout")}>‹</button><div style={{flex:1}}><h2 style={S.wT}>{activeExercise.name}</h2>{info.muscles && <p style={S.exMuscles}>{info.muscles}</p>}</div></div>
       {pr && <div style={S.prBox}><span style={S.prLbl}>Personal Record</span><span style={S.prVal}>{pr} lbs</span></div>}
-      {info.howto && info.howto.length > 0 && <>
-        <div style={S.cueHeader}>◆ How to Perform</div>
-        <div style={S.cueList}>{info.howto.map((c,i)=>(<div key={i} style={S.cueRow}><span style={S.cueNum}>{i+1}</span><span style={S.cueText}>{c}</span></div>))}</div>
-      </>}
-      <div style={S.cueHeader}>◆ Form Cues</div>
-      <div style={S.cueList}>{info.cues.map((c,i)=>(<div key={i} style={S.cueRow}><span style={S.cueNum}>›</span><span style={S.cueText}>{c}</span></div>))}</div>
+      {curated ? <>
+        {info.howto && info.howto.length > 0 && <>
+          <div style={S.cueHeader}>◆ How to Perform</div>
+          <div style={S.cueList}>{info.howto.map((c,i)=>(<div key={i} style={S.cueRow}><span style={S.cueNum}>{i+1}</span><span style={S.cueText}>{c}</span></div>))}</div>
+        </>}
+        <div style={S.cueHeader}>◆ Form Cues</div>
+        <div style={S.cueList}>{info.cues.map((c,i)=>(<div key={i} style={S.cueRow}><span style={S.cueNum}>›</span><span style={S.cueText}>{c}</span></div>))}</div>
+      </> : (
+        <CodexPanel
+          key={codexKey(activeExercise.name)}
+          exerciseName={activeExercise.name}
+          linkedId={codexLinks[codexKey(activeExercise.name)] || null}
+          onLink={(id)=>linkCodex(activeExercise.name, id)}
+        />
+      )}
       <div style={S.cueHeader}>◆ Progression</div>
       <ProgressionChart history={history} exerciseId={activeExercise.id} pr={pr}/>
       <div style={S.targetBox}><span style={S.targetLbl}>Target</span><span style={S.targetVal}>{targetSummary(activeExercise)}{activeExercise.note?` · ${activeExercise.note}`:""}</span></div>
@@ -2740,7 +2947,7 @@ export default function App() {
     <div style={S.c}>
       <AnimStyles/>
       <div style={S.wH}><button style={S.bk} onClick={()=>setView("stride-home")}>‹</button><h2 style={S.wT}>🏃 Run History</h2></div>
-      <div style={S.hL}>{runs.length===0&&<p style={S.emp}>No runs logged yet.</p>}{runs.map((r,i)=>{const rt = RUN_TYPES.find(t=>t.id===r.type) || RUN_TYPES[0]; return (<div key={i} style={S.hC}><div style={S.hCT}><span style={S.hCS}>{r.indoor ? "🏠" : rt.icon}</span><span style={S.hCN}>{r.distance} mi · {formatDuration(r.duration)}</span><span style={S.hCD}>{fmtDate(new Date(r.date))}</span></div><div><span style={S.hCM}>{rt.name}{r.indoor ? " · Treadmill" : ""}{r.pace?` · ${r.pace} pace`:""}{r.effort?` · Effort ${r.effort}/8`:""}{r.incline ? ` · ${r.incline}% incline` : ""}</span></div></div>);})}</div>
+      <div style={S.hL}>{runs.length===0&&<p style={S.emp}>No runs logged yet.</p>}{runs.map((r,i)=>{const rt = RUN_TYPES.find(t=>t.id===r.type) || RUN_TYPES[0]; return (<div key={i} style={S.hC}><div style={S.hCT}><span style={S.hCS}>{r.indoor ? "🏠" : rt.icon}</span><span style={S.hCN}>{r.distance} mi · {formatDuration(r.duration)}</span><span style={S.hCD}>{fmtDate(new Date(r.date))}</span></div><div><span style={S.hCM}>{rt.name}{r.indoor ? " · Treadmill" : ""}{r.pace?` · ${r.pace} pace`:""}{r.effort?` · Effort ${r.effort}/8`:""}{r.incline ? ` · ${r.incline}% incline` : ""}{r.conditions?.tempF != null ? ` · ${r.conditions.tempF}°F${r.conditions.humidity != null ? `, ${r.conditions.humidity}% humidity` : ""}` : ""}</span></div></div>);})}</div>
     </div>
   );
 
@@ -4104,6 +4311,11 @@ function StrideGPSView({ onFinish, onBack }) {
   const [currentSpeed, setCurrentSpeed] = useState(0); // meters per second
   const [accuracy, setAccuracy] = useState(null);
   const [path, setPath] = useState([]); // array of [lat, lng] for future map rendering
+  // The watchPosition callback is created once, so it must read the live
+  // status through a ref — a captured `status` stays "idle" forever, which
+  // left the screen stuck on "Acquiring Signal..." after the first GPS fix.
+  const statusRef = useRef(status);
+  useEffect(() => { statusRef.current = status; }, [status]);
 
   // Duration ticker
   useEffect(() => {
@@ -4120,6 +4332,7 @@ function StrideGPSView({ onFinish, onBack }) {
       setStatus("error"); setErrorMsg("GPS not available on this device."); return;
     }
     setStatus("requesting");
+    statusRef.current = "requesting";
     const id = navigator.geolocation.watchPosition(
       (pos) => {
         const { latitude, longitude, accuracy: acc, speed } = pos.coords;
@@ -4127,16 +4340,19 @@ function StrideGPSView({ onFinish, onBack }) {
         if (speed !== null && speed !== undefined) setCurrentSpeed(speed);
         setPath(prev => [...prev, [latitude, longitude]]);
         setLastPos(prev => {
-          if (prev && status !== "paused") {
+          if (prev && statusRef.current !== "paused") {
             const d = haversine(prev.lat, prev.lng, latitude, longitude);
             // Filter out GPS jitter: ignore movements under 2m or with poor accuracy
             if (d >= 2 && acc < 30) setDistance(prev => prev + d);
           }
           return { lat: latitude, lng: longitude };
         });
-        if (status === "requesting") { setStatus("tracking"); setStartTime(Date.now()); }
+        if (statusRef.current === "requesting") { statusRef.current = "tracking"; setStatus("tracking"); setStartTime(Date.now()); }
       },
       (err) => {
+        // Once a run is underway, a slow or missed fix must not throw the run away —
+        // keep what's tracked and wait for the next fix. Only lost permission ends it.
+        if ((statusRef.current === "tracking" || statusRef.current === "paused") && err.code !== 1) return;
         setStatus("error");
         setErrorMsg(err.code === 1 ? "Location permission denied. Enable it in your browser settings." : err.code === 2 ? "GPS signal unavailable. Try going outside." : "GPS error: " + err.message);
       },
@@ -4159,7 +4375,9 @@ function StrideGPSView({ onFinish, onBack }) {
     const finalDuration = Math.floor((Date.now() - startTime - pausedDuration) / 1000);
     const distanceMiles = distance / 1609.344;
     const pathNotes = path.length > 0 ? `GPS tracked: ${path.length} points` : "";
-    onFinish({ distance: distanceMiles, duration: finalDuration, notes: pathNotes, type: "easy" });
+    // startCoords only feeds the weather lookup on the log screen; it is not saved with the run.
+    const startCoords = path.length > 0 ? { lat: path[0][0], lng: path[0][1] } : null;
+    onFinish({ distance: distanceMiles, duration: finalDuration, notes: pathNotes, type: "easy", startCoords });
   };
   const cancelTracking = () => {
     if (!confirm("Discard this run? All GPS data will be lost.")) return;
@@ -4287,6 +4505,39 @@ function StrideLogView({ programWorkoutIdx, activeProgram, onSave, onBack, prefi
   // Treadmill-specific
   const [incline, setIncline] = useState("");
   const [speed, setSpeed] = useState("");
+  // Live conditions from Open-Meteo (free, no key). A GPS run already knows
+  // where it started, so it reads the sky without asking for location again.
+  const [sky, setSky] = useState({ status: "idle", cond: null, error: "" });
+  const skyCtrl = useRef(null);
+  const gpsStart = prefillData?.startCoords || null;
+
+  const readSky = async () => {
+    skyCtrl.current?.abort();
+    const ctrl = new AbortController(); skyCtrl.current = ctrl;
+    try {
+      let at = gpsStart;
+      if (!at) {
+        setSky({ status: "locating", cond: null, error: "" });
+        at = await getApproxPosition();
+        if (ctrl.signal.aborted) return;
+      }
+      setSky({ status: "loading", cond: null, error: "" });
+      const cond = await getCurrentConditions(at.lat, at.lng, { signal: ctrl.signal });
+      if (ctrl.signal.aborted) return;
+      setSky({ status: "done", cond, error: "" });
+      setWeather(toRunWeather(cond));
+    } catch (e) {
+      if (ctrl.signal.aborted || isAbort(e)) return;
+      setSky({ status: "error", cond: null, error: e.message || "Couldn't read the sky." });
+    }
+  };
+
+  useEffect(() => {
+    if (gpsStart && !prefillData?.indoor) readSky();
+    return () => skyCtrl.current?.abort();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const skyBusy = sky.status === "locating" || sky.status === "loading";
 
   const programInfo = programWorkoutIdx !== undefined && activeProgram ? STRIDE_PROGRAMS[activeProgram.id]?.workouts[programWorkoutIdx] : null;
   const totalDurSec = (parseInt(durMin)||0) * 60 + (parseInt(durSec)||0);
@@ -4302,6 +4553,10 @@ function StrideLogView({ programWorkoutIdx, activeProgram, onSave, onBack, prefi
       if (speed) runData.speed = parseFloat(speed);
     } else {
       runData.weather = weather;
+      if (sky.cond) {
+        const { tempF, feelsF, humidity, windMph, code, summary } = sky.cond;
+        runData.conditions = { tempF, feelsF, humidity, windMph, code, summary, source: "open-meteo" };
+      }
     }
     onSave(runData);
   };
@@ -4361,12 +4616,22 @@ function StrideLogView({ programWorkoutIdx, activeProgram, onSave, onBack, prefi
 
       {!indoor && <>
         <div style={S.sectionHead}>Weather</div>
+        <button style={{...S.skyBtn, opacity: skyBusy ? 0.6 : 1}} onClick={readSky} disabled={skyBusy}>
+          {sky.status === "locating" ? "◌ Finding you…" : sky.status === "loading" ? "◌ Reading the sky…" : sky.status === "done" ? "↻ Read the Sky Again" : `☁ Read the Sky${gpsStart ? "" : " (uses your location)"}`}
+        </button>
+        {sky.status === "done" && sky.cond && <div style={S.skyCard}>
+          <span style={S.skyMain}>{sky.cond.tempF ?? "–"}°F{sky.cond.feelsF !== null && sky.cond.feelsF !== sky.cond.tempF && <span style={S.skySub}> · feels {sky.cond.feelsF}°</span>}</span>
+          <span style={S.skyDetail}>{[sky.cond.summary, sky.cond.humidity !== null ? `${sky.cond.humidity}% humidity` : null, sky.cond.windMph !== null ? `wind ${sky.cond.windMph} mph` : null].filter(Boolean).join(" · ")}</span>
+          <span style={S.skyHint}>Conditions right now — adjust the chip below if your run was earlier.</span>
+        </div>}
+        {sky.status === "error" && <p style={S.archiveErr}>{sky.error}</p>}
         <div style={S.weatherGrid}>{WEATHER_OPTIONS.filter(w=>w.id!=="treadmill").map(w=>(
           <button key={w.id} style={{...S.weatherBtn,...(weather===w.id?S.weatherBtnActive:{})}} onClick={()=>setWeather(w.id)}>
             <span>{w.icon}</span>
             <span style={S.weatherName}>{w.name}</span>
           </button>
         ))}</div>
+        {sky.status === "done" && <p style={{...S.attribution,marginTop:"-8px"}}>Weather data by <a href="https://open-meteo.com/" {...extLink}>Open-Meteo.com</a></p>}
       </>}
 
       {indoor && <>
@@ -5310,4 +5575,34 @@ const S = {
   vaultCard:{display:"flex",flexDirection:"column",gap:"6px",padding:"16px",background:"rgba(139,122,94,0.05)",border:"1px solid rgba(139,122,94,0.15)",borderRadius:"12px",marginBottom:"14px"},
   vaultCardTitle:{fontSize:"16px",color:"#e8dcc8",fontWeight:"600",letterSpacing:"1px"},
   vaultCardDesc:{fontSize:"12px",color:"#8b7a5e",lineHeight:"1.6"},
+  // ── Free API panels (Open Library · Open-Meteo · wger) ──
+  archiveBox:{padding:"14px",background:"rgba(180,140,200,0.05)",border:"1px solid rgba(180,140,200,0.18)",borderRadius:"10px",marginBottom:"16px"},
+  archiveHead:{fontSize:"12px",color:"#b48cc8",letterSpacing:"3px",textTransform:"uppercase",marginBottom:"10px"},
+  archiveToggle:{width:"100%",padding:"10px",background:"none",border:"1px dashed rgba(180,140,200,0.3)",borderRadius:"8px",color:"#b48cc8",fontFamily:"inherit",fontSize:"13px",letterSpacing:"1px",cursor:"pointer",marginBottom:"12px"},
+  archiveNote:{fontSize:"12px",color:"#8b7a5e",lineHeight:"1.6",margin:"0 0 10px 0",letterSpacing:"0.5px"},
+  archiveErr:{fontSize:"12px",color:"#d4a09c",lineHeight:"1.6",margin:"0 0 10px 0",padding:"8px 10px",background:"rgba(196,122,106,0.08)",border:"1px solid rgba(196,122,106,0.25)",borderRadius:"8px"},
+  archiveFilled:{fontSize:"12px",color:"#a0c49c",lineHeight:"1.6",margin:"0 0 10px 0"},
+  archiveMeta:{fontSize:"11px",color:"#6b6252",display:"block",marginTop:"3px",letterSpacing:"0.5px"},
+  attribution:{fontSize:"10px",color:"#6b6252",letterSpacing:"0.5px",lineHeight:"1.6",margin:"4px 0 12px 0",textAlign:"center"},
+  skyBtn:{width:"100%",padding:"10px",background:"rgba(156,180,196,0.08)",border:"1px solid rgba(156,180,196,0.3)",borderRadius:"8px",color:"#9cb4c4",fontFamily:"inherit",fontSize:"13px",letterSpacing:"2px",cursor:"pointer",marginBottom:"10px"},
+  skyCard:{display:"flex",flexDirection:"column",gap:"3px",padding:"10px 14px",background:"rgba(156,180,196,0.06)",border:"1px solid rgba(156,180,196,0.2)",borderRadius:"8px",marginBottom:"10px",textAlign:"center"},
+  skyMain:{fontSize:"20px",color:"#e8dcc8",letterSpacing:"1px"},
+  skySub:{fontSize:"13px",color:"#9cb4c4"},
+  skyDetail:{fontSize:"12px",color:"#8b7a5e",letterSpacing:"0.5px"},
+  skyHint:{fontSize:"10px",color:"#6b6252",fontStyle:"italic",marginTop:"2px"},
+  codexBox:{display:"flex",flexDirection:"column",gap:"4px",padding:"14px",background:"rgba(196,169,106,0.06)",border:"1px solid rgba(196,169,106,0.2)",borderRadius:"10px",marginBottom:"16px"},
+  codexLabel:{fontSize:"10px",color:"#c4a96a",letterSpacing:"3px",textTransform:"uppercase"},
+  codexName:{fontSize:"17px",color:"#e8dcc8",letterSpacing:"1px"},
+  codexAliases:{fontSize:"11px",color:"#6b6252",fontStyle:"italic"},
+  codexImg:{width:"100%",maxHeight:"240px",objectFit:"contain",background:"#f4f1ea",borderRadius:"8px",margin:"8px 0 4px 0"},
+  codexFacts:{display:"flex",flexDirection:"column",gap:"4px",marginTop:"6px"},
+  codexFactRow:{display:"flex",gap:"10px",alignItems:"baseline"},
+  codexFactLbl:{fontSize:"10px",color:"#8b7a5e",letterSpacing:"2px",textTransform:"uppercase",width:"78px",flexShrink:0},
+  codexFactVal:{fontSize:"13px",color:"#d4c9a8",lineHeight:"1.4"},
+  codexIntro:{fontSize:"13px",color:"#8b7a5e",lineHeight:"1.6",margin:"0 0 12px 0"},
+  codexMatch:{display:"flex",gap:"12px",padding:"10px 12px",background:"rgba(139,122,94,0.05)",border:"1px solid rgba(139,122,94,0.12)",borderRadius:"10px",cursor:"pointer",fontFamily:"inherit",alignItems:"center"},
+  codexMatchThumb:{width:"48px",height:"48px",objectFit:"contain",background:"#f4f1ea",borderRadius:"6px",flexShrink:0},
+  codexMatchPh:{width:"48px",height:"48px",display:"flex",alignItems:"center",justifyContent:"center",background:"rgba(196,169,106,0.08)",border:"1px solid rgba(196,169,106,0.2)",borderRadius:"6px",color:"#c4a96a",flexShrink:0},
+  codexBindTag:{fontSize:"11px",color:"#c4a96a",letterSpacing:"1px",flexShrink:0},
+  codexUnlink:{width:"100%",padding:"10px",background:"none",border:"1px solid rgba(139,122,94,0.15)",borderRadius:"8px",color:"#6b6252",fontFamily:"inherit",fontSize:"12px",letterSpacing:"1px",cursor:"pointer",marginBottom:"16px"},
 };
